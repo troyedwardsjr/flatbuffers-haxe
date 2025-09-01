@@ -1,0 +1,18 @@
+build-compiler.hxml
+
+--next
+
+--cwd tests
+generate.hxml
+
+--next
+
+build-js.hxml
+
+--next
+
+build-cpp.hxml
+
+--next
+
+--cmd build/cpp/UnitTest-debug

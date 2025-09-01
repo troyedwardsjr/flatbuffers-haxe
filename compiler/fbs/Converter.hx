@@ -13,7 +13,9 @@ typedef HaxeModule = {
 	types: Array<TypeDefinition>,
 	declTypeRef: Map<String, FbsDeclaration>,
 	structSizeRef: Map<String, StructSize>,
-	structPaddingRef: Map<String, StructPadding>
+	structPaddingRef: Map<String, StructPadding>,
+	fileIdentifier:Null<String>,
+	fileExtension:Null<String>
 }
 
 typedef StructSize = {
@@ -35,7 +37,7 @@ typedef FieldType = {
 
 class Converter {
 	static var nullPos:Position = { min: 0, max: 0, file: "" };
-	var currentModule:HaxeModule;
+	public var currentModule:HaxeModule;
 
 	public function new() {
 		currentModule = {
@@ -44,7 +46,9 @@ class Converter {
 			toplevel: [],
 			declTypeRef: new Map<String, FbsDeclaration>(),
 			structSizeRef: new Map<String, StructSize>(),
-			structPaddingRef: new Map<String, StructPadding>()
+			structPaddingRef: new Map<String, StructPadding>(),
+			fileIdentifier: null,
+			fileExtension: null
 		};
 	}
 
@@ -54,6 +58,15 @@ class Converter {
 			currentModule.toplevel.push(convertNamespace(decl));
 		});
 		currentModule.toplevel.push(convertImport());
+		parsedObj.fileIdentifiers.map(function(decl:FbsDeclaration) {
+			currentModule.fileIdentifier = convertFromDeclString(decl);
+		});
+		parsedObj.fileExtensions.map(function(decl:FbsDeclaration) {
+			currentModule.fileExtension = convertFromDeclString(decl);
+		});
+		parsedObj.rootTypes.map(function(decl:FbsDeclaration) {
+			currentModule.className = convertFromDeclArrayString(decl);
+		});
 		parsedObj.enums.map(function(decl:FbsDeclaration) {
 			currentModule.types.push(convertEnum(decl));
 		});
@@ -63,12 +76,9 @@ class Converter {
 		parsedObj.tables.map(function(decl:FbsDeclaration) {
 			currentModule.types.push(convertTable(decl));
 		});
-		parsedObj.rootTypes.map(function(decl:FbsDeclaration) {
-			currentModule.className = convertRootType(decl);
-		});
 
 		var printer:haxe.macro.Printer = new haxe.macro.Printer();
-        for (t in currentModule.types){
+		for (t in currentModule.types){
 			trace(printer.printTypeDefinition(t));
 		};
 
@@ -76,9 +86,18 @@ class Converter {
 	}
 
 	function storeDeclTypes(parsedObj:ParsedObject):Void {
-		for(field in Reflect.fields(parsedObj)) {
-            for (decl in cast ( Reflect.field(parsedObj, field), Array<Dynamic>)) {
-				switch cast(decl, FbsDeclaration) {
+		var lists:Array<Array<FbsDeclaration>> = [
+			parsedObj.namespaces,
+			parsedObj.enums,
+			parsedObj.unions,
+			parsedObj.structs,
+			parsedObj.tables,
+			parsedObj.rootTypes
+		];
+
+		for (list in lists) {
+			for (decl in list) {
+				switch (cast decl:FbsDeclaration) {
 					case DNamespace(p):
 						currentModule.declTypeRef.set(p[p.length - 1], decl);
 					case DEnum(p):
@@ -91,9 +110,10 @@ class Converter {
 						currentModule.declTypeRef.set(p.name, decl);
 					case DRootType(p):
 						currentModule.declTypeRef.set(p[p.length - 1], decl);
+					case DFileIdentifier(p): continue;
+					case DFileExtension(p): continue;
 				}
-            }
-
+			}
 		}
 	}
 
@@ -114,12 +134,17 @@ class Converter {
 
 	function convertEnum(decl:FbsDeclaration):TypeDefinition {
 		var enumObj:FbsEnum = decl.getParameters()[0];
-		var fields:Array<Field> = enumObj.ctors.mapi(function(i:Int, ctor:FbsEnumCtor):Field {
+		
+		// Calculate values correctly for sequential enums
+		var nextValue = 0;
+		var fields:Array<Field> = enumObj.ctors.map(function(ctor:FbsEnumCtor):Field {
 			var fieldVal = 0;
 			if (ctor.value != null) {
 				fieldVal = Std.parseInt(ctor.value);
+				nextValue = fieldVal + 1;
 			} else {
-				fieldVal = i;
+				fieldVal = nextValue;
+				nextValue++;
 			}
 			return {
 				name: ctor.name.getParameters()[0],
@@ -130,15 +155,155 @@ class Converter {
 				pos: nullPos
 			}
 		});
+		// Determine base type for the enum abstract. Use Int64 for long/ulong, otherwise Int.
+		var baseType:ComplexType = makeType("Int");
+		// Detect bit_flags metadata
+		var isBitFlags:Bool = false;
+		if (enumObj.metadata != null) {
+			for (m in enumObj.metadata) {
+				if (m.key == "bit_flags") {
+					isBitFlags = true;
+					break;
+				}
+			}
+		}
+
+		switch enumObj.type {
+			case TPrimitive(TLong) | TPrimitive(TULong):
+				if (isBitFlags) {
+					haxe.macro.Context.error("64-bit (bit_flags) enums are currently unsupported; remove (bit_flags) or use a 32-bit enum type.", nullPos);
+				}
+				baseType = makeType("Int64", ["haxe"]);
+			case _:
+		}
+
+		// If enum has metadata with key "bit_flags", produce a bit-flags style abstract.
+		var enumMetaParams:Array<Expr> = [];
+		var isBitFlags:Bool = false;
+		if (enumObj.metadata != null) {
+			for (m in enumObj.metadata) {
+				if (m.key == "bit_flags") {
+					isBitFlags = true;
+					enumMetaParams.push(makeIdent("bit_flags"));
+					break;
+				}
+			}
+		}
+
+		// inline constructor: Haxe handles from/to conversions for abstracts, so provide
+		// an inline constructor that assigns the underlying value.
+		var newField:Field = {
+			name: 'new',
+			kind: FFun({
+				args: [makeFuncArg('i', makeType('Int'))],
+				ret: null,
+				expr: makeExpr(EBlock([
+					makeExpr(EBinop(OpAssign, makeIdent('this'), makeIdent('i')))
+				])),
+				params: null
+			}),
+			doc: null,
+			// mark inline via metadata so generated code is `inline function new(i:Int) { ... }`
+			meta: [{ name: 'inline', params: [], pos: nullPos }],
+			access: [APublic],
+			pos: nullPos
+		};
+
+		var methods = [newField];
+
+		if (isBitFlags) {
+			return convertEnumBitFlags(enumObj, fields, methods);
+		}
+
+		var allFields:Array<Field> = Lambda.array(Lambda.flatten([
+			fields,
+			methods
+		]));
+
 		return {
 			pack: [],
 			name: enumObj.name,
 			pos: nullPos,
-			meta: [{name: ":enum", params: [], pos: nullPos}],
+			meta: [],
 			params: [],
 			isExtern: false,
-			kind: TDAbstract(makeType("Int")),
-			fields: Lambda.array(fields)
+			kind: TDAbstract(baseType, [AbEnum], [baseType], [baseType]),
+			fields: allFields
+		}
+	}
+
+	// Convert enum declared with (bit_flags) into an abstract that supports bitwise ops.
+	function convertEnumBitFlags(enumObj:FbsEnum, fieldsConst:Array<Field>, methods:Array<Field>):TypeDefinition {
+		var baseType = makeType("Int");
+		var name:String = enumObj.name;
+		// Build constant fields: for bit_flags, use explicit values when provided, 
+		// otherwise use 1 << (previous bit position + 1)
+		var nextBitIndex = 0;
+		var constFields:Array<Field> = enumObj.ctors.map(function(ctor:FbsEnumCtor):Field {
+			var fieldVal:Int = 0;
+			if (ctor.value != null) {
+				var explicitValue = Std.parseInt(ctor.value);
+				fieldVal = 1 << explicitValue;
+				nextBitIndex = explicitValue + 1;
+			} else {
+				fieldVal = 1 << nextBitIndex;
+				nextBitIndex++;
+			}
+			
+			return {
+				name: ctor.name.getParameters()[0],
+				kind: FVar(null, { expr: EConst(CInt(Std.string(fieldVal))), pos: nullPos }),
+				doc: null,
+				meta: [],
+				access: [],
+				pos: nullPos
+			};
+		});
+
+		// Operator declarations: or and and
+		var opOr:Field = {
+			name: 'or',
+			kind: FFun({
+				args: [makeFuncArg('a', makeType(name)), makeFuncArg('b', makeType(name))],
+				ret: makeType(name),
+				expr: null,
+				params: null
+			}),
+			doc: null,
+			meta: [{name: ':op', params: [makeIdent('a|b')], pos: nullPos}],
+			access: [APublic, AStatic],
+			pos: nullPos
+		};
+
+		var opAnd:Field = {
+			name: 'and',
+			kind: FFun({
+				args: [makeFuncArg('a', makeType(name)), makeFuncArg('b', makeType(name))],
+				ret: makeType(name),
+				expr: null,
+				params: null
+			}),
+			doc: null,
+			meta: [{name: ':op', params: [makeIdent('a&b')], pos: nullPos}],
+			access: [APublic, AStatic],
+			pos: nullPos
+		};
+
+		var allFields:Array<Field> = Lambda.array(Lambda.flatten([
+			constFields,
+			methods,
+			[opOr, opAnd]
+		]));
+
+		return {
+			pack: [],
+			name: name,
+			pos: nullPos,
+			meta: [],
+			params: [],
+			isExtern: false,
+			kind: TDAbstract(baseType, [AbEnum], [baseType], [baseType]),
+			fields: allFields
 		}
 	}
 
@@ -389,11 +554,22 @@ class Converter {
 							))
 						));
 					} else {
-						retExpr = makeExpr(EReturn(
-							makeExpr(ETernary(
-								makeIdent('offset != 0'), makeIdent('this.bb.${fieldType.alias}(this.bb_pos + offset)'), makeIdent(fieldType.defaultVal)
-							))
-						));
+						// Non-vector scalar field: for booleans we must return Bool and convert
+						// the underlying byte to a boolean. Strings remain nullable.
+						switch (cast field.type:FbsType) {
+							case TPrimitive(TBool):
+								retExpr = makeExpr(EReturn(
+									makeExpr(ETernary(
+										makeIdent('offset != 0'), makeIdent('(this.bb.readInt8(this.bb_pos + offset) != 0)'), makeIdentFromBool(false)
+									))
+								));
+							default:
+								retExpr = makeExpr(EReturn(
+									makeExpr(ETernary(
+										makeIdent('offset != 0'), makeIdent('this.bb.${fieldType.alias}(this.bb_pos + offset)'), makeIdent(fieldType.defaultVal)
+									))
+								));
+						}
 					}
 				case TComposite(t):
 					fieldType = {type: makeType(t), alias: t, memSize: 0, defaultVal: '0'};
@@ -446,14 +622,31 @@ class Converter {
 			vtable_offset += 2;
 			if(field.isVector) {
 				var vecFieldArray:Array<Field>;
+				// Determine return type for vector element getter
+				var vecElemRet:ComplexType = null;
+				switch (field.type) {
+					case TPrimitive(_):
+						var primElem = (cast field.type.getParameters()[0]:FbsPrimitiveType);
+						switch primElem {
+							case TString:
+								vecElemRet = makeType('Null', null, [TPType(makeType('String'))]);
+							case TBool:
+								vecElemRet = makeType('Bool');
+							case _:
+								vecElemRet = fieldType.type;
+						}
+					case TComposite(_):
+						vecElemRet = makeType('Null', null, [TPType(fieldType.type)]);
+				}
+
 				vecFieldArray = [{
 					name: field.name,
 					kind: FFun({
 						args: args,
-						ret: makeType('Null', null, [TPType(fieldType.type)]),
+						ret: vecElemRet,
 						expr: makeExpr(EBlock([
 							makeExpr(makeVar(
-								'offset', makeType('Null<Int>'), makeIdent('this.bb.__offset(this.bb_pos, ${vtable_offset})')
+								'offset', makeType('Int'), makeIdent('this.bb.__offset(this.bb_pos, ${vtable_offset})')
 							)),
 							retExpr
 						])),
@@ -470,9 +663,9 @@ class Converter {
 						args: [],
 						ret: makeType('Null', null, [TPType(makeType("Int"))]),
 						expr: makeExpr(EBlock([
-							makeExpr(makeVar(
-								'offset', makeType('Null<Int>'), makeIdent('this.bb.__offset(this.bb_pos, ${vtable_offset})')
-							)),
+								makeExpr(makeVar(
+									'offset', makeType('Int'), makeIdent('this.bb.__offset(this.bb_pos, ${vtable_offset})')
+								)),
 							makeExpr(EReturn(
 								makeExpr(ETernary(
 									makeIdent('offset != 0'), makeIdent('this.bb.__vector_len(this.bb_pos + offset)'), makeIdent(fieldType.defaultVal)
@@ -502,9 +695,9 @@ class Converter {
 								args: [],
 								ret: makeType('Null', null, [TPType(makeType('${typeAlias}Array'))]),
 								expr: makeExpr(EBlock([
-									makeExpr(makeVar(
-										'offset', makeType('Null<Int>'), makeIdent('this.bb.__offset(this.bb_pos, ${vtable_offset})')
-									)),
+										makeExpr(makeVar(
+											'offset', makeType('Int'), makeIdent('this.bb.__offset(this.bb_pos, ${vtable_offset})')
+										)),
 									makeExpr(EReturn(
 										makeExpr(ETernary(
 											makeIdent('offset != 0'), makeIdent('${typeAlias}Array.fromBytes(this.bb.bytes().view.buffer, this.bb.bytes().view.byteOffset + this.bb.__vector(this.bb_pos + offset), this.bb.__vector_len(this.bb_pos + offset))'), makeIdent('null')
@@ -536,7 +729,7 @@ class Converter {
 									ret: makeType('Null', null, [TPType(makeType('${typeAlias}Array'))]),
 									expr: makeExpr(EBlock([
 										makeExpr(makeVar(
-											'offset', makeType('Null<Int>'), makeIdent('this.bb.__offset(this.bb_pos, ${vtable_offset})')
+											'offset', makeType('Int'), makeIdent('this.bb.__offset(this.bb_pos, ${vtable_offset})')
 										)),
 										makeExpr(EReturn(
 											makeExpr(ETernary(
@@ -556,14 +749,31 @@ class Converter {
 				}
 				return vecFieldArray;
 			} else {
+				// Determine the Haxe return type for this field getter.
+				var retType:ComplexType = null;
+				switch (field.type) {
+					case TPrimitive(_):
+						var prim = (cast field.type.getParameters()[0]:FbsPrimitiveType);
+						switch prim {
+							case TString:
+								retType = makeType('Null', null, [TPType(makeType('String'))]);
+							case TBool:
+								retType = makeType('Bool');
+							case _:
+								retType = fieldType.type;
+						}
+					case TComposite(_):
+						retType = makeType('Null', null, [TPType(fieldType.type)]);
+				}
+
 				return [{
 					name: field.name,
 					kind: FFun({
 						args: args,
-						ret: makeType('Null', null, [TPType(fieldType.type)]),
+						ret: retType,
 						expr: makeExpr(EBlock([
 							makeExpr(makeVar(
-								'offset', makeType('Null<Int>'), makeIdent('this.bb.__offset(this.bb_pos, ${vtable_offset})')
+								'offset', makeType('Int'), makeIdent('this.bb.__offset(this.bb_pos, ${vtable_offset})')
 							)),
 							retExpr
 						])),
@@ -605,12 +815,11 @@ class Converter {
 			switch (field.type) {
 				case TPrimitive(_):
 					fieldType = convertType(field.type.getParameters()[0]);
+					var typeCast = "";
 					if(!field.isVector) {
 						switch((cast field.type.getParameters()[0]:FbsPrimitiveType)) {
-							case TByte:
-								fieldName += " ? 1 : 0";
-							case TUByte:
-								fieldName += " ? 1 : 0";
+							case TBool:
+								typeCast = " ? 1 : 0";
 							case TLong:
 								fieldType.defaultVal = "builder.createLong(0, 0)";
 							case TULong:
@@ -632,7 +841,7 @@ class Converter {
 					expr = makeExpr(EBlock([
 						makeExpr(ECall(
 							makeIdent('builder.addField${fieldType.alias}'),
-							[makeIdent(Std.string(i)), makeIdent(fieldName), makeIdent(fieldType.defaultVal)]
+							[makeIdent(Std.string(i)), makeIdent(fieldName + typeCast), makeIdent(fieldType.defaultVal)]
 						))
 					]));
 				case TComposite(t):
@@ -717,7 +926,9 @@ class Converter {
 							case DTable(p):
 								elem_size = Std.string(4);
 								num_elems = Std.string(4);
-								fieldType.type = makeType('Array<${p.name}>');
+								// For vectors of tables we expect an array of Offsets (not table instances).
+								fieldType.type = makeType('Array<Offset>');
+								fieldType.alias = 'Offset';
 								skipCreate = false;
 							default:
 						}
@@ -734,26 +945,35 @@ class Converter {
 						num_elems = Std.string(fieldType.memSize);
 				}
 				if(!skipCreate) {
+					var elemExpr = switch (fieldType.alias) {
+						case 'Offset': 'data[i]';
+						case _: switch (cast field.type:FbsType) {
+							case TPrimitive(TBool): '(data[i] ? 1 : 0)';
+							case _: 'cast data[i]';
+						}
+					};
+
 					addFieldArray.push({
-							name: 'create${field.name.charAt(0).toUpperCase() + field.name.substr(1)}Vector',
-							kind: FFun({
-								args: [makeFuncArg("builder", makeType("Builder")), makeFuncArg("data", fieldType.type)],
-								ret: makeType('Offset'),
+						name: 'create${field.name.charAt(0).toUpperCase() + field.name.substr(1)}Vector',
+						kind: FFun({
+							args: [makeFuncArg("builder", makeType("Builder")), makeFuncArg("data", fieldType.type)],
+							ret: makeType('Offset'),
 								expr: makeExpr(EBlock([
 									makeExpr(ECall(
 										makeIdent('builder.startVector'),
 										[makeIdent(elem_size), makeIdent('data.length'), makeIdent(num_elems)]
 									)),
 									makeIdent('var i:Int = data.length - 1'),
-									makeIdent('while (i >= 0) { builder.add${fieldType.alias}(cast data[i]); i--; }'),
+									// Use elemExpr computed above.
+									makeIdent('while (i >= 0) { builder.add${fieldType.alias}(' + elemExpr + '); i--; }'),
 									makeIdent('return builder.endVector()')
 								])),
-								params: null
-							}),
-							doc: null,
-							meta: [],
-							access: [APublic, AStatic],
-							pos: nullPos
+							params: null
+						}),
+						doc: null,
+						meta: [],
+						access: [APublic, AStatic],
+						pos: nullPos
 					});
 				}
 				addFieldArray.push({
@@ -784,9 +1004,9 @@ class Converter {
 				args: [makeFuncArg("builder", makeType("Builder"))],
 				ret: makeType('Offset'),
 				expr: makeExpr(EBlock([
-					makeExpr(makeVar(
-						'offset', makeType('Null<Int>'), makeIdent('builder.endObject()')
-					)),
+						makeExpr(makeVar(
+							'offset', makeType('Int'), makeIdent('builder.endObject()')
+						)),
 					makeExpr(EReturn(
 						makeIdent('offset')
 					))
@@ -799,15 +1019,45 @@ class Converter {
 			pos: nullPos
 		}
 
+		var rootFields:Array<Field> = [];
+
+		var isRoot = structObj.name == currentModule.className;
+		if (isRoot) {
+			var finisher = this.generateFinisher(false);
+			var finisherSizePrefixed = this.generateFinisher(true);
+
+			rootFields = [finisher, finisherSizePrefixed];
+
+			if (currentModule.fileIdentifier != null) {
+				var bufferHasIdent:Field = {
+					name: 'bufferHasIdentifier',
+					kind: FFun({
+						args: [makeFuncArg('bb', makeType('ByteBuffer'))],
+						ret: makeType('Bool'),
+						expr: makeExpr(EBlock([
+							makeExpr(EReturn(makeExpr(ECall(makeIdent('bb.__has_identifier'), [makeString(currentModule.fileIdentifier)]))))
+						])),
+						params: null
+					}),
+					doc: null,
+					meta: [],
+					access: [APublic, AStatic],
+					pos: nullPos
+				};
+				rootFields.push(bufferHasIdent);
+			}
+		}
+
 		var allFields:Array<Field> = Lambda.array(Lambda.flatten([
 			makeBbVars(),
 			[makeCon()],
 			[makeInitFunc(structObj.name)],
+			rootFields,
 			[convertTableGetRoot(structObj)],
 			Lambda.flatten(funcFields),
 			[funcStartFields],
 			Lambda.flatten(funcAddFields),
-			[funcEndFields]
+			[funcEndFields],
 		]));
 
 		return {
@@ -846,9 +1096,14 @@ class Converter {
 
 	// Convert Root Type.
 
-	function convertRootType(decl:FbsDeclaration):String {
+	function convertFromDeclArrayString(decl:FbsDeclaration):String {
 		var structObj:Array<String> = decl.getParameters()[0];
 		return structObj[0];
+	}
+
+	function convertFromDeclString(decl:FbsDeclaration):String {
+		var structObj:String = decl.getParameters()[0];
+		return structObj;
 	}
 
 	// Utils.
@@ -897,6 +1152,9 @@ class Converter {
 	}
 	static inline function makeString(name:String):Expr {
 		return makeExpr(EConst(CString(name)));
+	}
+	static inline function makeIdentFromBool(value:Bool):Expr {
+		return makeExpr(EConst(CIdent(if (value) "true" else "false")));
 	}
 
 	// Shorthand for constructor.
@@ -959,5 +1217,34 @@ class Converter {
 				access: [],
 				pos: nullPos
 		}];
+	}
+
+	function generateFinisher(sizePrefixed:Bool): Field {
+		var idStr = currentModule.fileIdentifier;
+		var expr = makeExpr(ECall(makeIdent('builder.finish'), [
+			makeIdent('offset'),
+			idStr != null ? makeString(idStr) : makeIdent('null'),
+			makeIdentFromBool(sizePrefixed)
+		]));
+		
+		var name = sizePrefixed
+			? 'finishSizePrefixed' + currentModule.className + 'Buffer'
+			: 'finish' + currentModule.className + 'Buffer';
+
+		var field:Field = {
+			name: name,
+			kind: FFun({
+				args: [makeFuncArg('builder', makeType('Builder')), makeFuncArg('offset', makeType('Offset'))],
+				ret: makeType('Void'),
+				expr: makeExpr(EBlock([expr])),
+				params: null
+			}),
+			doc: null,
+			meta: [],
+			access: [APublic, AStatic],
+			pos: nullPos
+		};
+
+		return field;
 	}
 }
